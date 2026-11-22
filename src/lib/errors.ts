@@ -101,6 +101,7 @@ const MESSAGES: Record<string, string | MessageFor> = {
   GEO_LOW_ACCURACY: (accuracy) =>
     `Your phone reported a location uncertainty of ±${accuracy}m, which is too wide for attendance verification. On Android, set CampusPulse/Roll Call location permission to Allow all the time or Allow only while using, enable Use precise location, turn on Google Location Accuracy, then retry outdoors or near an open window. Keep the app open while GPS settles.`,
   GEO_TIMEOUT: 'Getting your location took too long. Move to an open area and try again.',
+  GEO_CANCELLED: 'Location check was cancelled. Tap Check In again when ready.',
   GEO_INSECURE: 'Location only works on a secure (https) link.',
 
   // General

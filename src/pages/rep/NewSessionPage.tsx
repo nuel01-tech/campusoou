@@ -1,4 +1,4 @@
-﻿import { useEffect, useMemo, useState, type FormEvent } from 'react';
+﻿import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useAction, useAsync } from '@/hooks/useAsync';
 import { getClass } from '@/services/classes';
@@ -84,7 +84,9 @@ function NewSessionForm({ klass, sessions }: Awaited<ReturnType<typeof loadShape
 
   const [fix, setFix] = useState<GeoFix | null>(null);
   const [locating, setLocating] = useState(false);
+  const [liveAccuracy, setLiveAccuracy] = useState<number | null>(null);
   const [geoError, setGeoError] = useState<AppError | null>(null);
+  const locateAbortRef = useRef<AbortController | null>(null);
 
   // Track which of the 15 weeks already have sessions (for the typed course, or across all courses if blank)
   const weeksWithSessions = useMemo(() => {
@@ -100,21 +102,44 @@ function NewSessionForm({ klass, sessions }: Awaited<ReturnType<typeof loadShape
   }, [sessions, course]);
 
   const findMe = async () => {
+    locateAbortRef.current?.abort();
+    const controller = new AbortController();
+    locateAbortRef.current = controller;
+
     setLocating(true);
+    setLiveAccuracy(null);
     setGeoError(null);
     try {
-      setFix(await locate({ targetAccuracy: 20, timeoutMs: 45_000 }));
+      const next = await locate({
+        targetAccuracy: 20,
+        maxAccuracy: 250,
+        settleMs: 6_000,
+        timeoutMs: 45_000,
+        onProgress: setLiveAccuracy,
+        signal: controller.signal,
+      });
+      setFix(next);
     } catch (e) {
-      setGeoError(toAppError(e));
+      const err = toAppError(e);
+      if (err.code !== 'GEO_CANCELLED') {
+        setGeoError(err);
+      }
     } finally {
-      setLocating(false);
+      if (locateAbortRef.current === controller) {
+        setLocating(false);
+      }
     }
   };
 
   useEffect(() => {
     if (!isBackfill) {
       void findMe();
+    } else {
+      locateAbortRef.current?.abort();
     }
+    return () => {
+      locateAbortRef.current?.abort();
+    };
   }, [isBackfill]);
 
   const handleSelectWeek = (w: number) => {
@@ -171,8 +196,8 @@ function NewSessionForm({ klass, sessions }: Awaited<ReturnType<typeof loadShape
         title={isBackfill ? `Log & Mark Past Session (Week ${week})` : 'Start a Lecture Session'}
         subtitle={
           isBackfill
-            ? `${klass.name} Â· Select any omitted semester week (Week 1 â€“ 15) to create its record and manually mark student attendance.`
-            : `${klass.name} Â· Stand inside the venue so your phone captures the exact lecture hall coordinates.`
+            ? `${klass.name} · Select any omitted semester week (Week 1 – 15) to create its record and manually mark student attendance.`
+            : `${klass.name} · Stand inside the venue so your phone captures the exact lecture hall coordinates.`
         }
         back={{ to: `/rep/class/${klass.id}`, label: klass.name }}
       />
@@ -239,11 +264,11 @@ function NewSessionForm({ klass, sessions }: Awaited<ReturnType<typeof loadShape
         <div className="stack-xs">
           <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
             <span className="field-label">
-              Select Semester Week (Week 1 â€“ Week 15)
-              {course.trim() ? ` Â· ${course.trim().toUpperCase()}` : ''}
+              Select Semester Week (Week 1 – Week 15)
+              {course.trim() ? ` · ${course.trim().toUpperCase()}` : ''}
             </span>
             <span className="muted small">
-              Green = session already recorded Â· Grey = omitted / no session yet
+              Green = session already recorded · Grey = omitted / no session yet
             </span>
           </div>
 
@@ -271,7 +296,7 @@ function NewSessionForm({ klass, sessions }: Awaited<ReturnType<typeof loadShape
                     {heldCount > 0 ? (
                       <span className="row" style={{ gap: '0.2rem', justifyContent: 'center' }}>
                         <CheckCircle2Icon size={10} />
-                        <span>{heldCount > 1 ? `${heldCount}Ã—` : 'Held'}</span>
+                        <span>{heldCount > 1 ? `${heldCount}×` : 'Held'}</span>
                       </span>
                     ) : (
                       'Empty'
@@ -288,13 +313,13 @@ function NewSessionForm({ klass, sessions }: Awaited<ReturnType<typeof loadShape
             label="Selected Week Number"
             value={week}
             onChange={(e) => handleSelectWeek(Number(e.target.value))}
-            hint="Standard semesters have 15 weeks (Week 1 â€“ Week 15)."
+            hint="Standard semesters have 15 weeks (Week 1 – Week 15)."
           >
             {SEMESTER_WEEKS.map((w) => {
               const heldCount = weeksWithSessions.get(w) ?? 0;
               return (
                 <option key={w} value={w}>
-                  Week {w} {heldCount > 0 ? `(âœ“ ${heldCount} session${heldCount > 1 ? 's' : ''} recorded)` : '(No session yet â€” Omitted)'}
+                  Week {w} {heldCount > 0 ? `(✓ ${heldCount} session${heldCount > 1 ? 's' : ''} recorded)` : '(No session yet — Omitted)'}
                 </option>
               );
             })}
@@ -347,6 +372,9 @@ function NewSessionForm({ klass, sessions }: Awaited<ReturnType<typeof loadShape
             <LocationBox
               fix={fix}
               locating={locating}
+              liveAccuracy={liveAccuracy}
+              radiusM={Number(radius)}
+              onUseRadius={(r) => setRadius(String(r))}
               error={geoError}
               onRetry={findMe}
               showMissing={touched}
@@ -378,7 +406,7 @@ function NewSessionForm({ klass, sessions }: Awaited<ReturnType<typeof loadShape
           {isBackfill ? <ClipboardCheckIcon size={16} /> : <MapPinIcon size={16} />}
           <span>
             {isBackfill
-              ? `Create Week ${week} Record & Mark Students Manually â†’`
+              ? `Create Week ${week} Record & Mark Students Manually →`
               : `Start Live GPS Session (Week ${week})`}
           </span>
         </Button>
@@ -390,20 +418,33 @@ function NewSessionForm({ klass, sessions }: Awaited<ReturnType<typeof loadShape
 function LocationBox({
   fix,
   locating,
+  liveAccuracy,
+  radiusM,
+  onUseRadius,
   error,
   onRetry,
   showMissing,
 }: {
   fix: GeoFix | null;
   locating: boolean;
+  liveAccuracy: number | null;
+  radiusM: number;
+  onUseRadius: (radius: number) => void;
   error: AppError | null;
   onRetry: () => void;
   showMissing: boolean;
 }) {
   if (locating) {
     return (
-      <Alert tone="info" title="Acquiring GPS coordinatesâ€¦">
-        Stand inside the venue. The session centre is set to where you are now.
+      <Alert tone="info" title="Acquiring GPS coordinates…">
+        Stand inside the venue. The session centre is set to where you are now.{' '}
+        {liveAccuracy != null && (
+          <span>
+            {liveAccuracy <= 250
+              ? `Current GPS reading: ±${liveAccuracy} m — tightening briefly…`
+              : `Current reading: ±${liveAccuracy} m (waiting for a clearer GPS lock)…`}
+          </span>
+        )}
       </Alert>
     );
   }
@@ -425,21 +466,39 @@ function LocationBox({
   if (!fix) {
     return showMissing ? <Alert tone="error">Set the venue location before starting.</Alert> : null;
   }
+  const roundedAcc = Math.round(fix.accuracy);
   const rough = fix.accuracy > 50;
+  const recommendedRadius = RADII.find((r) => r >= roundedAcc) ?? 200;
+  const radiusTooSmall = roundedAcc > radiusM && recommendedRadius > radiusM;
+
   return (
     <Alert
       tone={rough ? 'warning' : 'success'}
-      title={`GPS Location Locked Â· Â±${Math.round(fix.accuracy)} m accuracy`}
+      title={`GPS Location Locked · ±${roundedAcc} m accuracy`}
       action={
-        <Button size="sm" variant="secondary" type="button" onClick={onRetry}>
-          <RefreshCwIcon size={13} />
-          <span>Refresh</span>
-        </Button>
+        <div className="row" style={{ gap: '0.35rem', flexWrap: 'wrap' }}>
+          {radiusTooSmall && (
+            <Button
+              size="sm"
+              variant="secondary"
+              type="button"
+              onClick={() => onUseRadius(recommendedRadius)}
+            >
+              Use {recommendedRadius} m radius
+            </Button>
+          )}
+          <Button size="sm" variant="secondary" type="button" onClick={onRetry}>
+            <RefreshCwIcon size={13} />
+            <span>Refresh</span>
+          </Button>
+        </div>
       }
     >
-      {rough
-        ? 'That is a rough reading. Move closer to a window or refresh, or choose a larger radius.'
-        : 'Students must be within the radius of this point to verify attendance.'}
+      {radiusTooSmall
+        ? `Your GPS reading (±${roundedAcc} m) is wider than the selected ${radiusM} m radius, which may cause students in the hall to see "outside allowed area". Refresh near a window or switch to ${recommendedRadius} m radius.`
+        : rough
+          ? 'That is a rough reading. Move closer to a window or refresh, or choose a larger radius.'
+          : 'Students must be within the radius of this point to verify attendance.'}
       <br />
       <Link
         className="small"
@@ -447,7 +506,7 @@ function LocationBox({
         target="_blank"
         rel="noreferrer"
       >
-        View coordinates on OpenStreetMap â†’
+        View coordinates on OpenStreetMap →
       </Link>
     </Alert>
   );

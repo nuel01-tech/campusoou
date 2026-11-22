@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { Session as AuthSession, User } from '@supabase/supabase-js';
 import { getAuthSession, getMyProfile, isStudentUser, onAuthChange, signOut, type Role } from '@/services/auth';
 import type { Profile } from '@/types';
@@ -24,10 +24,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [studentAccount, setStudentAccount] = useState(false);
   const [ready, setReady] = useState(false);
+  const lastUserIdRef = useRef<string | null>(null);
 
   const syncSession = useCallback(async (s: AuthSession | null) => {
     const user = s?.user ?? null;
     if (!user) {
+      lastUserIdRef.current = null;
       setSession(null);
       setProfile(null);
       setStudentAccount(false);
@@ -35,12 +37,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       return;
     }
 
+    const sameUser = lastUserIdRef.current === user.id;
+
     if (user.is_anonymous) {
-      const claimed = await isStudentUser(user.id).catch(() => false);
-      setSession(s);
-      setProfile(null);
-      setStudentAccount(claimed);
-      setReady(true);
+      try {
+        const claimed = await isStudentUser(user.id);
+        lastUserIdRef.current = user.id;
+        setSession(s);
+        setProfile(null);
+        setStudentAccount(claimed);
+      } catch {
+        // Transient network hiccup during token refresh: preserve current student
+        // role for the same user instead of kicking them off /me mid-check-in.
+        setSession(s);
+        if (!sameUser) {
+          setProfile(null);
+          setStudentAccount(false);
+        }
+      } finally {
+        setReady(true);
+      }
       return;
     }
 
@@ -48,19 +64,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const p = await getMyProfile(user.id);
       if (p && !p.active) {
         await signOut().catch(() => {});
+        lastUserIdRef.current = null;
         setSession(null);
         setProfile(null);
         setStudentAccount(false);
       } else {
         const isStu = !p ? await isStudentUser(user.id) : false;
+        lastUserIdRef.current = user.id;
         setSession(s);
         setProfile(p);
         setStudentAccount(isStu);
       }
     } catch {
       setSession(s);
-      setProfile(null);
-      setStudentAccount(false);
+      if (!sameUser) {
+        setProfile(null);
+        setStudentAccount(false);
+      }
     } finally {
       setReady(true);
     }

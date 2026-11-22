@@ -1,4 +1,4 @@
-import { useCallback } from 'react';
+import { useCallback, useEffect } from 'react';
 import { Link, Navigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '@/hooks/useAuth';
 import { useAction, useAsync, useNow, usePolling } from '@/hooks/useAsync';
@@ -41,7 +41,8 @@ import {
   ShieldCheckIcon,
   SmartphoneIcon,
 } from '@/components/icons';
-import { formatDate, formatTime, isOpen } from '@/lib/format';
+import { formatDate, formatTime } from '@/lib/format';
+import { getServerClockOffsetMs, syncServerClock } from '@/lib/clock';
 import type { Attendance } from '@/types';
 
 type StudentTabKey = 'live' | 'history' | 'device' | 'profile';
@@ -79,6 +80,11 @@ function StudentDashboard() {
   );
   const history = useAsync(() => (classId ? listMyCheckIns() : Promise.resolve([])), [classId]);
   const now = useNow(10_000);
+  const serverNow = now + getServerClockOffsetMs();
+
+  useEffect(() => {
+    void syncServerClock();
+  }, []);
 
   const refresh = useCallback(() => {
     void sessions.reload({ silent: true });
@@ -151,7 +157,9 @@ function StudentDashboard() {
   }
 
   const { student, className } = me.data;
-  const open = (sessions.data ?? []).filter((s) => isOpen(s, now));
+  // Trust sessions returned as open by the server; only hide locally once ends_at
+  // has passed in server-adjusted time so slow phone clocks never hide live lectures.
+  const open = (sessions.data ?? []).filter((s) => new Date(s.ends_at).getTime() > serverNow);
   const checkIns = (history.data ?? []).filter((c) => c.session);
   const bySession = new Map<string, Attendance>((history.data ?? []).map((a) => [a.session_id, a]));
 
@@ -162,8 +170,12 @@ function StudentDashboard() {
   const hasPermanentLogin = hasPermanentStudentLogin(user);
 
   const addCheckIn = (row: Attendance) => {
-    history.setData((prev) => [{ ...row, session: null }, ...(prev ?? [])]);
+    history.setData((prev) => [
+      { ...row, session: null },
+      ...(prev ?? []).filter((item) => item.session_id !== row.session_id),
+    ]);
     void history.reload({ silent: true });
+    void localToken.reload({ silent: true });
   };
 
   const tabItems: VerticalTabItem<StudentTabKey>[] = [
@@ -391,7 +403,7 @@ function StudentDashboard() {
                       key={s.id}
                       session={s}
                       student={student}
-                      now={now}
+                      now={serverNow}
                       checkedIn={bySession.get(s.id)}
                       onCheckedIn={addCheckIn}
                     />

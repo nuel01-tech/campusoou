@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { checkIn } from '@/services/student';
 import { locate } from '@/lib/geo';
 import { verifyDevicePasskey } from '@/lib/webauthn';
@@ -23,9 +23,26 @@ export function CheckInCard({ session, student, checkedIn, now, onCheckedIn }: P
   const [error, setError] = useState<AppError | null>(null);
   const [lastFix, setLastFix] = useState<{ accuracy: number } | null>(null);
   const [liveAccuracy, setLiveAccuracy] = useState<number | null>(null);
+  const runningRef = useRef(false);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  const cancelLocate = () => {
+    abortRef.current?.abort();
+  };
 
   const run = async () => {
+    if (runningRef.current) return;
+    runningRef.current = true;
     setError(null);
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     try {
       setPhase('auth');
       // 1. Verify the exact hardware passkey & persistent device token bound during claim,
@@ -36,9 +53,18 @@ export function CheckInCard({ session, student, checkedIn, now, onCheckedIn }: P
         session.id,
       );
 
+      if (controller.signal.aborted) return;
+
       setPhase('locating');
       setLiveAccuracy(null);
-      const fix = await locate({ onProgress: setLiveAccuracy });
+      const fix = await locate({
+        targetAccuracy: 50,
+        maxAccuracy: 250,
+        settleMs: 8_000,
+        timeoutMs: 90_000,
+        onProgress: setLiveAccuracy,
+        signal: controller.signal,
+      });
       setLastFix({ accuracy: Math.round(fix.accuracy) });
 
       setPhase('sending');
@@ -52,8 +78,10 @@ export function CheckInCard({ session, student, checkedIn, now, onCheckedIn }: P
       onCheckedIn(row);
     } catch (e) {
       const err = toAppError(e);
-      // Server says we're already in: treat it as success from the student's view.
-      if (err.code === 'ALREADY_CHECKED_IN') {
+      if (err.code === 'GEO_CANCELLED') {
+        setError(null);
+      } else if (err.code === 'ALREADY_CHECKED_IN') {
+        // Server says we're already in: treat it as success from the student's view.
         onCheckedIn({
           id: 'local',
           session_id: session.id,
@@ -63,8 +91,12 @@ export function CheckInCard({ session, student, checkedIn, now, onCheckedIn }: P
           accuracy_m: lastFix?.accuracy ?? null,
           manual: false,
         });
-      } else setError(err);
+      } else {
+        setError(err);
+      }
     } finally {
+      runningRef.current = false;
+      abortRef.current = null;
       setPhase('idle');
     }
   };
@@ -144,14 +176,21 @@ export function CheckInCard({ session, student, checkedIn, now, onCheckedIn }: P
             </p>
           )}
           {phase === 'locating' && (
-            <p className="fine-print center">
-              Waiting for GPS inside {session.venue} ({session.radius_m}m radius)…{' '}
-              {liveAccuracy == null
-                ? 'No reading yet. Keep this page open.'
-                : liveAccuracy > 1000
-                  ? `Current reading ±${liveAccuracy}m is a cell-tower guess, not GPS. Step outside or near a window, switch on Google Location Accuracy, and wait up to 90s.`
-                  : `Current reading ±${liveAccuracy}m (needs ±250m or better). Improving…`}
-            </p>
+            <div className="stack-xs" style={{ alignItems: 'center' }}>
+              <p className="fine-print center">
+                Waiting for GPS inside {session.venue} ({session.radius_m}m radius)…{' '}
+                {liveAccuracy == null
+                  ? 'No reading yet. Keep this page open.'
+                  : liveAccuracy <= 250
+                    ? `GPS locked at ±${liveAccuracy}m — tightening briefly before recording…`
+                    : liveAccuracy > 1000
+                      ? `Current reading ±${liveAccuracy}m is a cell-tower guess, not GPS. Step near a window or outside, enable Google Location Accuracy, and wait a moment.`
+                      : `Current reading ±${liveAccuracy}m (needs ±250m or better). Improving…`}
+              </p>
+              <Button variant="ghost" size="sm" type="button" onClick={cancelLocate}>
+                Cancel GPS check
+              </Button>
+            </div>
           )}
           {error && <Alert tone="error">{error.message}</Alert>}
         </>

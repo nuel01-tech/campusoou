@@ -14,32 +14,48 @@ import {
   markBatchAttendance,
   markPresent,
   removeAttendance,
+  updateSessionLocation,
   updateSessionWeek,
 } from '@/services/sessions';
 import {
+  Alert,
   Badge,
   Button,
   ConfirmButton,
   ErrorAlert,
   PageHeader,
   PageLoader,
+  SelectField,
   StatusPill,
   StudentCell,
   TextField,
 } from '@/components/ui';
 import {
   CalendarDaysIcon,
+  MapPinIcon,
   MessageSquareIcon,
   QrCodeIcon,
+  RefreshCwIcon,
   XIcon,
   ZapIcon,
 } from '@/components/icons';
 import { toAppError } from '@/lib/errors';
 import { formatDate, formatTime, isOpen, timeLeft } from '@/lib/format';
+import { getServerClockOffsetMs, syncServerClock } from '@/lib/clock';
+import { locate } from '@/lib/geo';
 import { SEMESTER_WEEKS } from '@/lib/week';
 import type { Attendance, Session, Student } from '@/types';
 
 type Filter = 'all' | 'present' | 'absent' | 'late' | 'excused';
+const RADII = [30, 50, 100, 200, 500];
+
+function isRowLate(row: Attendance | undefined, session: Session | undefined, student: Student): boolean {
+  if (!row) return false;
+  if (row.status === 'excused') return false;
+  if (row.status === 'late') return true;
+  if (row.manual || student.is_rep || !session) return false;
+  return new Date(row.checked_in_at).getTime() - new Date(session.starts_at).getTime() > 15 * 60_000;
+}
 
 export default function LiveSessionPage() {
   const { sessionId = '' } = useParams();
@@ -47,6 +63,11 @@ export default function LiveSessionPage() {
   const navigate = useNavigate();
   const toast = useToast();
   const now = useNow(5_000);
+  const serverNow = now + getServerClockOffsetMs();
+
+  useEffect(() => {
+    void syncServerClock();
+  }, []);
 
   const [filter, setFilter] = useState<Filter>('all');
   const [query, setQuery] = useState('');
@@ -59,6 +80,10 @@ export default function LiveSessionPage() {
   // Modals for Attendance Management Features
   const [showQrModal, setShowQrModal] = useState(false);
   const [showBatchModal, setShowBatchModal] = useState(false);
+  const [showGpsModal, setShowGpsModal] = useState(false);
+  const [gpsRadiusDraft, setGpsRadiusDraft] = useState('50');
+  const [gpsRecalibrating, setGpsRecalibrating] = useState(false);
+  const [gpsLiveAccuracy, setGpsLiveAccuracy] = useState<number | null>(null);
   const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([]);
   const [batchActionPending, setBatchActionPending] = useState(false);
   const [excuseStudent, setExcuseStudent] = useState<Student | null>(null);
@@ -90,14 +115,14 @@ export default function LiveSessionPage() {
 
   const attendance = useAsync(() => listAttendance(sessionId), [sessionId]);
 
-  const live = base.data ? isOpen(base.data.session, now) : false;
+  const live = base.data ? isOpen(base.data.session, serverNow) : false;
 
   // Automatically enable manual marking controls when viewing a past/closed session
   useEffect(() => {
-    if (base.data && !isOpen(base.data.session, Date.now())) {
+    if (base.data && !isOpen(base.data.session, serverNow)) {
       setOverrideActive(true);
     }
-  }, [base.data]);
+  }, [base.data, serverNow]);
 
   const refreshAttendance = useCallback(() => {
     void attendance.reload({ silent: true });
@@ -114,12 +139,47 @@ export default function LiveSessionPage() {
     toast(`Moved session to Week ${nextWeek}`);
   });
 
-  const close = useAction(async () => updateSession(await closeSession(sessionId)));
+  const close = useAction(async () => {
+    if (!base.data) return;
+    updateSession(await closeSession(base.data.session));
+  });
   const extend = useAction(async (mins: number) => {
     if (!base.data) return;
     updateSession(await extendSession(base.data.session, mins));
     toast(`Extended by ${mins} min`);
   });
+  const saveRadius = useAction(async (nextRadius: number) => {
+    if (!base.data) return;
+    const updated = await updateSessionLocation(sessionId, { radius_m: nextRadius });
+    updateSession(updated);
+    toast(`Session GPS radius updated to ${nextRadius} m`);
+  });
+  const recalibrateGps = async () => {
+    if (!base.data || gpsRecalibrating) return;
+    setGpsRecalibrating(true);
+    setGpsLiveAccuracy(null);
+    try {
+      const fix = await locate({
+        targetAccuracy: 20,
+        maxAccuracy: 250,
+        settleMs: 6_000,
+        timeoutMs: 45_000,
+        onProgress: setGpsLiveAccuracy,
+      });
+      const updated = await updateSessionLocation(sessionId, {
+        lat: fix.lat,
+        lng: fix.lng,
+        radius_m: Number(gpsRadiusDraft) || base.data.session.radius_m,
+      });
+      updateSession(updated);
+      toast(`Venue GPS updated (±${Math.round(fix.accuracy)} m accuracy)`);
+      setShowGpsModal(false);
+    } catch (e) {
+      toast(toAppError(e).message, 'error');
+    } finally {
+      setGpsRecalibrating(false);
+    }
+  };
   const remove = useAction(async () => {
     if (!base.data) return;
     const classId = base.data.session.class_id;
@@ -155,7 +215,7 @@ export default function LiveSessionPage() {
     return students.filter((s) => {
       const row = byStudent.get(s.id);
       const isPresent = Boolean(row);
-      const isLate = row?.status === 'late';
+      const isLate = isRowLate(row, base.data?.session, s);
       const isExcused = row?.status === 'excused';
 
       if (filter === 'present' && !isPresent) return false;
@@ -165,22 +225,30 @@ export default function LiveSessionPage() {
       if (!q) return true;
       return s.full_name.toLowerCase().includes(q) || s.matric_no.toLowerCase().includes(q);
     });
-  }, [students, byStudent, filter, query]);
+  }, [students, byStudent, base.data?.session, filter, query]);
 
-  const toggleStudent = async (st: Student, status: 'present' | 'late' | 'excused' = 'present', note?: string) => {
-    const existing = byStudent.get(st.id);
+  const markStudent = async (st: Student, status: 'present' | 'late' | 'excused' = 'present', note?: string) => {
     setBusyStudent(st.id);
     try {
-      if (existing && status === 'present' && existing.status === 'present') {
-        await removeAttendance(existing.id);
-        attendance.setData((prev) => (prev ?? []).filter((a) => a.id !== existing.id));
-      } else {
-        const added = await markPresent(sessionId, st.id, status, note);
-        attendance.setData((prev) => {
-          const others = (prev ?? []).filter((a) => a.student_id !== st.id);
-          return [...others, added];
-        });
-      }
+      const added = await markPresent(sessionId, st.id, status, note);
+      attendance.setData((prev) => {
+        const others = (prev ?? []).filter((a) => a.student_id !== st.id);
+        return [...others, added];
+      });
+    } catch (e) {
+      toast(toAppError(e).message, 'error');
+    } finally {
+      setBusyStudent(null);
+    }
+  };
+
+  const undoStudent = async (st: Student) => {
+    const existing = byStudent.get(st.id);
+    if (!existing) return;
+    setBusyStudent(st.id);
+    try {
+      await removeAttendance(existing.id);
+      attendance.setData((prev) => (prev ?? []).filter((a) => a.id !== existing.id));
     } catch (e) {
       toast(toAppError(e).message, 'error');
     } finally {
@@ -249,6 +317,20 @@ export default function LiveSessionPage() {
         back={{ to: `/rep/class/${klass.id}`, label: klass.name }}
         actions={
           <div className="row">
+            {live && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  setGpsRadiusDraft(String(session.radius_m));
+                  setGpsLiveAccuracy(null);
+                  setShowGpsModal(true);
+                }}
+              >
+                <MapPinIcon size={14} />
+                <span>GPS & Radius</span>
+              </Button>
+            )}
             <Button variant="secondary" size="sm" onClick={() => setShowQrModal(true)}>
               <QrCodeIcon size={14} />
               <span>Broadcast QR</span>
@@ -319,14 +401,14 @@ export default function LiveSessionPage() {
             </Button>
           )}
           {live ? (
-            <Badge tone="live">Open · {timeLeft(session.ends_at, now)}</Badge>
+            <Badge tone="live">Open · {timeLeft(session.ends_at, serverNow)}</Badge>
           ) : (
             <Badge tone="muted">Closed</Badge>
           )}
         </div>
       </section>
 
-      <ErrorAlert error={attendance.error ?? close.error ?? extend.error ?? remove.error} />
+      <ErrorAlert error={attendance.error ?? close.error ?? extend.error ?? saveRadius.error ?? remove.error} />
 
       <div className="toolbar">
         <div className="segmented" role="tablist" aria-label="Filter students">
@@ -376,9 +458,7 @@ export default function LiveSessionPage() {
             {filtered.map((s) => {
               const row = byStudent.get(s.id);
               const busy = busyStudent === s.id;
-              const isLate =
-                row?.status === 'late' ||
-                (row && new Date(row.checked_in_at).getTime() - new Date(session.starts_at).getTime() > 15 * 60_000);
+              const isLate = isRowLate(row, session, s);
               const isExcused = row?.status === 'excused';
 
               return (
@@ -427,7 +507,7 @@ export default function LiveSessionPage() {
                           variant={row ? 'ghost' : 'secondary'}
                           size="sm"
                           loading={busy}
-                          onClick={() => toggleStudent(s, 'present')}
+                          onClick={() => (row ? undoStudent(s) : markStudent(s, 'present'))}
                         >
                           {row ? 'Undo' : 'Present'}
                         </Button>
@@ -436,7 +516,7 @@ export default function LiveSessionPage() {
                             variant="ghost"
                             size="sm"
                             loading={busy}
-                            onClick={() => toggleStudent(s, 'late')}
+                            onClick={() => markStudent(s, 'late')}
                           >
                             Late
                           </Button>
@@ -624,11 +704,90 @@ export default function LiveSessionPage() {
               </Button>
               <Button
                 onClick={async () => {
-                  await toggleStudent(excuseStudent, 'excused', excuseNote);
+                  await markStudent(excuseStudent, 'excused', excuseNote);
                   setExcuseStudent(null);
                 }}
               >
                 Save Excuse
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 4. Live Session GPS Recalibration & Radius Modal */}
+      {showGpsModal && (
+        <div
+          className="cmd-backdrop"
+          onClick={() => !gpsRecalibrating && setShowGpsModal(false)}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div
+            className="cmd-modal stack"
+            onClick={(e) => e.stopPropagation()}
+            style={{ maxWidth: '460px', padding: '1.5rem' }}
+          >
+            <div className="section-head">
+              <div>
+                <h3>Update Venue GPS & Radius</h3>
+                <p className="muted small">
+                  Fix &ldquo;outside allowed area&rdquo; errors without restarting the session.
+                </p>
+              </div>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={gpsRecalibrating}
+                onClick={() => setShowGpsModal(false)}
+              >
+                <XIcon size={15} />
+              </Button>
+            </div>
+
+            <SelectField
+              label="GPS check-in radius"
+              value={gpsRadiusDraft}
+              onChange={(e) => setGpsRadiusDraft(e.target.value)}
+              hint="Students inside the lecture hall can check in within this radius."
+            >
+              {RADII.map((r) => (
+                <option key={r} value={r}>
+                  {r} m
+                </option>
+              ))}
+            </SelectField>
+
+            {gpsRecalibrating && (
+              <Alert tone="info" title="Recalibrating lecture venue GPS…">
+                Stand inside {session.venue} while we acquire fresh coordinates.{' '}
+                {gpsLiveAccuracy != null && `Current accuracy: ±${gpsLiveAccuracy} m.`}
+              </Alert>
+            )}
+
+            <div className="stack-xs">
+              <Button
+                type="button"
+                block
+                loading={saveRadius.pending}
+                disabled={gpsRecalibrating || Number(gpsRadiusDraft) === session.radius_m}
+                onClick={async () => {
+                  const updated = await saveRadius.run(Number(gpsRadiusDraft));
+                  if (updated) setShowGpsModal(false);
+                }}
+              >
+                Save Radius Only ({gpsRadiusDraft} m)
+              </Button>
+              <Button
+                type="button"
+                variant="secondary"
+                block
+                loading={gpsRecalibrating}
+                disabled={saveRadius.pending}
+                onClick={() => void recalibrateGps()}
+              >
+                <RefreshCwIcon size={14} />
+                <span>Re-capture My Current GPS Here + Save Radius</span>
               </Button>
             </div>
           </div>

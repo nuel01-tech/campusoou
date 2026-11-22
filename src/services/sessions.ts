@@ -1,6 +1,7 @@
 import { chunk, fetchAll, supabase } from './db';
 import { listStudents } from './roster';
-import { check, unwrap } from '@/lib/errors';
+import { check, toAppError, unwrap } from '@/lib/errors';
+import { serverNowMs, syncServerClock } from '@/lib/clock';
 import type { Attendance, Session, Student } from '@/types';
 
 export interface NewSession {
@@ -82,13 +83,41 @@ export async function autoMarkClassRepsForSession(
 
 export async function createSession(input: NewSession): Promise<Session> {
   const { duration_min, is_backfill, session_date, ...rest } = input;
+  const { security_code, ...baseRest } = rest;
+
+  if (!is_backfill) {
+    // Prefer server-side session creation so Postgres `now()` sets starts_at/ends_at
+    // cleanly, completely eliminating Class Rep phone clock-skew bugs.
+    const rpcRes = await supabase.rpc('create_live_session', {
+      p_class_id: baseRest.class_id,
+      p_course_code: baseRest.course_code,
+      p_venue: baseRest.venue,
+      p_lat: baseRest.lat,
+      p_lng: baseRest.lng,
+      p_radius_m: baseRest.radius_m,
+      p_week: baseRest.week,
+      p_duration_min: duration_min,
+      p_security_code: security_code?.trim() || null,
+    });
+    if (!rpcRes.error && rpcRes.data) {
+      const session = rpcRes.data as Session;
+      await autoMarkClassRepsForSession(session.id, session.class_id);
+      return session;
+    }
+    if (rpcRes.error && toAppError(rpcRes.error).code !== 'DB_NOT_MIGRATED') {
+      throw toAppError(rpcRes.error);
+    }
+  }
+
+  await syncServerClock();
+  const nowMs = serverNowMs();
+
   let starts: Date;
   let ends: Date;
 
   if (is_backfill) {
     // Create a closed past session for manual attendance backfill of an omitted week.
     const parsed = session_date ? new Date(`${session_date}T09:00:00`) : null;
-    const nowMs = Date.now();
     if (parsed && !Number.isNaN(parsed.getTime()) && parsed.getTime() < nowMs - 120_000) {
       starts = parsed;
       ends = new Date(starts.getTime() + 60_000);
@@ -97,11 +126,11 @@ export async function createSession(input: NewSession): Promise<Session> {
       ends = new Date(nowMs - 60_000);
     }
   } else {
-    starts = new Date();
-    ends = new Date(starts.getTime() + duration_min * 60_000);
+    // Nudge starts_at 5s earlier as a safety margin when falling back to client-supplied timestamps.
+    starts = new Date(nowMs - 5_000);
+    ends = new Date(nowMs + duration_min * 60_000);
   }
 
-  const { security_code, ...baseRest } = rest;
   const payload = security_code
     ? { ...baseRest, security_code: security_code.trim(), starts_at: starts.toISOString(), ends_at: ends.toISOString() }
     : { ...baseRest, starts_at: starts.toISOString(), ends_at: ends.toISOString() };
@@ -117,6 +146,15 @@ export async function createSession(input: NewSession): Promise<Session> {
   const session = unwrap<Session>(res);
   await autoMarkClassRepsForSession(session.id, session.class_id);
   return session;
+}
+
+export async function updateSessionLocation(
+  id: string,
+  updates: { lat?: number; lng?: number; radius_m?: number },
+): Promise<Session> {
+  return unwrap(
+    await supabase.from('sessions').update(updates).eq('id', id).select().single(),
+  );
 }
 
 export async function updateSessionWeek(id: string, week: number): Promise<Session> {
@@ -139,14 +177,18 @@ export async function updateSessionSecurityCode(
   );
 }
 
-export async function closeSession(id: string): Promise<Session> {
+export async function closeSession(sessionOrId: Session | string): Promise<Session> {
+  const id = typeof sessionOrId === 'string' ? sessionOrId : sessionOrId.id;
+  const startsMs = typeof sessionOrId === 'string' ? 0 : new Date(sessionOrId.starts_at).getTime();
+  // Never violate `check (ends_at > starts_at)` even if rep clicks "End now" immediately or has clock skew.
+  const endMs = Math.max(serverNowMs(), startsMs + 1_000);
   return unwrap(
-    await supabase.from('sessions').update({ ends_at: new Date().toISOString() }).eq('id', id).select().single(),
+    await supabase.from('sessions').update({ ends_at: new Date(endMs).toISOString() }).eq('id', id).select().single(),
   );
 }
 
 export async function extendSession(session: Session, minutes: number): Promise<Session> {
-  const base = Math.max(Date.now(), new Date(session.ends_at).getTime());
+  const base = Math.max(serverNowMs(), new Date(session.ends_at).getTime());
   return unwrap(
     await supabase
       .from('sessions')
@@ -197,7 +239,10 @@ export async function markPresent(
     return unwrap(
       await supabase
         .from('attendance')
-        .insert({ session_id: sessionId, student_id: studentId, manual: true })
+        .upsert(
+          { session_id: sessionId, student_id: studentId, manual: true } as any,
+          { onConflict: 'session_id,student_id' },
+        )
         .select()
         .single(),
     );

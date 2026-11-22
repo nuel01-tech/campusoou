@@ -1164,6 +1164,78 @@ as $$
   select 'ok'::text;
 $$;
 
+create or replace function public.server_now()
+returns timestamptz
+language sql
+volatile
+security definer
+set search_path = public
+as $$
+  select now();
+$$;
+
+create or replace function public.create_live_session(
+  p_class_id      uuid,
+  p_course_code   text,
+  p_venue         text,
+  p_lat           float8,
+  p_lng           float8,
+  p_radius_m      int,
+  p_week          int,
+  p_duration_min  int,
+  p_security_code text default null
+)
+returns public.sessions
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_duration int := greatest(1, least(coalesce(p_duration_min, 15), 720));
+  v_now      timestamptz := now();
+  v_row      public.sessions;
+begin
+  if auth.uid() is null then
+    raise exception 'NOT_AUTHENTICATED';
+  end if;
+
+  if not public.is_class_owner(p_class_id) then
+    raise exception 'PERMISSION';
+  end if;
+
+  if p_lat is null or p_lng is null or p_lat not between -90 and 90 or p_lng not between -180 and 180 then
+    raise exception 'INVALID_LOCATION';
+  end if;
+
+  insert into public.sessions (
+    class_id,
+    course_code,
+    venue,
+    lat,
+    lng,
+    radius_m,
+    week,
+    starts_at,
+    ends_at,
+    security_code
+  ) values (
+    p_class_id,
+    p_course_code,
+    p_venue,
+    p_lat,
+    p_lng,
+    p_radius_m,
+    p_week,
+    v_now,
+    v_now + make_interval(mins => v_duration),
+    nullif(trim(coalesce(p_security_code, '')), '')
+  )
+  returning * into v_row;
+
+  return v_row;
+end;
+$$;
+
 -- -----------------------------------------------------------------------------
 -- Anti-DDoS & Brute-Force Rate Limiter (Server-Side Token Bucket)
 -- -----------------------------------------------------------------------------
@@ -1556,7 +1628,7 @@ begin
   -- Keep validation based on valid coordinates, reported accuracy, the
   -- server-side geofence, registered-device binding and one-time passkey proof.
 
-  if v_distance - least(p_accuracy, 25) > v_session.radius_m then
+  if v_distance - least(p_accuracy, 50) > v_session.radius_m then
     raise exception 'OUT_OF_RANGE' using detail = round(v_distance)::text;
   end if;
 
@@ -1806,6 +1878,7 @@ grant select, insert, update, delete on table public.attendance to authenticated
 revoke all on function public.claim_student(text, text, text, text, text) from public, anon;
 revoke all on function public.bind_student_passkey(text, text) from public, anon;
 revoke all on function public.list_open_student_sessions(uuid) from public, anon;
+revoke all on function public.create_live_session(uuid, text, text, float8, float8, int, int, int, text) from public, anon;
 revoke all on function public.check_in(uuid, float8, float8, float8, text, text, text, text) from public, anon;
 revoke all on function public.update_my_student_profile(text, text) from public, anon;
 revoke all on function public.save_student_credentials(text, text) from public, anon;
@@ -1819,6 +1892,7 @@ revoke all on function public.set_rep_active(uuid, boolean) from public, anon;
 revoke all on function public.delete_rep(uuid) from public, anon;
 
 grant execute on function public.ping() to anon, authenticated;
+grant execute on function public.server_now() to anon, authenticated;
 grant execute on function public.has_super_admin() to anon, authenticated;
 grant execute on function public.bootstrap_super_admin(text, text, text) to anon, authenticated;
 grant execute on function public.ensure_first_super_admin(text) to authenticated;
@@ -1826,6 +1900,7 @@ grant execute on function public.get_class_by_code(text) to anon, authenticated;
 grant execute on function public.claim_student(text, text, text, text, text) to authenticated;
 grant execute on function public.bind_student_passkey(text, text) to authenticated;
 grant execute on function public.list_open_student_sessions(uuid) to authenticated;
+grant execute on function public.create_live_session(uuid, text, text, float8, float8, int, int, int, text) to authenticated;
 grant execute on function public.check_in(uuid, float8, float8, float8, text, text, text, text) to authenticated;
 grant execute on function public.update_my_student_profile(text, text) to authenticated;
 grant execute on function public.save_student_credentials(text, text) to authenticated;

@@ -37,8 +37,7 @@ function ClaimForm({ code }: { code: string }) {
   // If this phone has already claimed, skip the form.
   const existing = useAsync(
     () => (ready && role === 'student' ? getMyEnrollment() : Promise.resolve(null)),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [ready],
+    [ready, role],
   );
 
   const claim = useAction(async () => {

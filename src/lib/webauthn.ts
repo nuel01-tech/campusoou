@@ -248,7 +248,22 @@ export async function detectIncognitoMode(): Promise<boolean> {
     return false;
   }
 
+  // If this browser already holds a persisted CampusPulse device token in
+  // localStorage or IndexedDB, it is a normal persistent profile (not a fresh
+  // Incognito window) — never falsely block it due to low free disk space.
+  try {
+    if (window.localStorage.getItem(LS_DEVICE_TOKEN_KEY)) {
+      return false;
+    }
+    if (await readIdb(LS_DEVICE_TOKEN_KEY)) {
+      return false;
+    }
+  } catch {
+    // Continue to browser heuristics below
+  }
+
   // 2. Chromium / WebKit FileSystem API check (fails immediately in Incognito)
+  // Guarded with a short timeout so deprecated/quirky WebViews never hang.
   const w = window as unknown as {
     webkitRequestFileSystem?: (
       type: number,
@@ -259,26 +274,38 @@ export async function detectIncognitoMode(): Promise<boolean> {
   };
   if (typeof w.webkitRequestFileSystem === 'function') {
     const isIncog = await new Promise<boolean>((resolve) => {
-      w.webkitRequestFileSystem!(
-        0,
-        100,
-        () => resolve(false),
-        () => resolve(true),
-      );
+      let done = false;
+      const finish = (val: boolean) => {
+        if (done) return;
+        done = true;
+        clearTimeout(t);
+        resolve(val);
+      };
+      const t = setTimeout(() => finish(false), 1200);
+      try {
+        w.webkitRequestFileSystem!(
+          0,
+          100,
+          () => finish(false),
+          () => finish(true),
+        );
+      } catch {
+        finish(false);
+      }
     });
     if (isIncog) return true;
   }
 
   // 3. StorageManager quota heuristic — only flag ultra-restricted RAM quotas (< 115 MB)
-  //    so budget 2GB/3GB RAM Android phones in normal mode are never falsely blocked.
+  //    when storage is empty. Never treat an API error as Incognito.
   if (navigator.storage && typeof navigator.storage.estimate === 'function') {
     try {
-      const { quota } = await navigator.storage.estimate();
-      if (typeof quota === 'number' && quota > 0 && quota < 115_000_000) {
+      const { quota, usage } = await navigator.storage.estimate();
+      if (typeof quota === 'number' && quota > 0 && quota < 115_000_000 && (!usage || usage < 1_000_000)) {
         return true;
       }
     } catch {
-      return true;
+      return false;
     }
   }
 
@@ -467,6 +494,43 @@ async function isPlatformWebAuthnAvailable(): Promise<boolean> {
   }
 }
 
+function isWebAuthnPlatformError(err: unknown): boolean {
+  const domErr = err as { name?: string; message?: string } | null | undefined;
+  const name = String(domErr?.name ?? '');
+  const msg = String(domErr?.message ?? '');
+  if (
+    name === 'NotSupportedError' ||
+    name === 'SecurityError' ||
+    name === 'UnknownError' ||
+    name === 'InvalidStateError' ||
+    name === 'ConstraintError' ||
+    name === 'OperationError'
+  ) {
+    return true;
+  }
+  return /not supported|platform|agent|security|unimplemented|no credentials|authenticator/i.test(msg);
+}
+
+/**
+ * Checks whether this browser's IndexedDB already holds the non-extractable
+ * WebCrypto keypair whose SPKI fingerprint matches `expectedPasskeyId`.
+ */
+async function matchesLocalWebCryptoVault(expectedPasskeyId: string): Promise<boolean> {
+  if (!expectedPasskeyId.startsWith('wc_') || typeof window === 'undefined' || !window.crypto?.subtle) {
+    return false;
+  }
+  try {
+    const keyPair = await readIdbObject<CryptoKeyPair>(IDB_CRYPTO_KEY);
+    if (!keyPair?.publicKey) return false;
+    const spki = await window.crypto.subtle.exportKey('spki', keyPair.publicKey);
+    const digest = await window.crypto.subtle.digest('SHA-256', spki);
+    const id = `wc_${bytesToBase64Url(digest).slice(0, 32)}`;
+    return id === expectedPasskeyId;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Registers a hardware-bound Passkey on the student's phone AT CLAIM TIME.
  * Uses native WebAuthn Platform Passkey when supported by the browser/OS, and
@@ -535,12 +599,11 @@ export async function registerDevicePasskey(
       throw err;
     }
     const domErr = err as { name?: string; message?: string };
-    const errMsg = String(domErr?.message ?? '');
     // If the student explicitly cancelled the biometric prompt (and it wasn't a platform/agent error),
     // ask them to confirm again.
     if (
       (domErr?.name === 'NotAllowedError' || domErr?.name === 'AbortError') &&
-      !/not supported|platform|agent|security|unimplemented/i.test(errMsg)
+      !isWebAuthnPlatformError(err)
     ) {
       throw appError('PASSKEY_CANCELLED');
     }
@@ -568,10 +631,20 @@ export async function verifyDevicePasskey(
     throw appError('PASSKEY_REQUIRED');
   }
 
-  const localDeviceToken = await getExistingDeviceToken();
+  let localDeviceToken = await getExistingDeviceToken();
   // If another student's device token is stored on this browser, block before prompting
   if (localDeviceToken && localDeviceToken !== expectedDeviceToken) {
     throw appError('DEVICE_MISMATCH');
+  }
+
+  // If localStorage was cleared but this phone still holds the matching non-extractable
+  // IndexedDB WebCrypto keypair, restore the bound device token automatically.
+  if (!localDeviceToken && expectedPasskeyId.startsWith('wc_')) {
+    if (await matchesLocalWebCryptoVault(expectedPasskeyId)) {
+      await saveDeviceToken(expectedDeviceToken);
+      await saveLocalPasskeyId(expectedPasskeyId);
+      localDeviceToken = expectedDeviceToken;
+    }
   }
 
   // If this phone bound via the WebCrypto ECDSA device vault (or is currently inside an In-App WebView
@@ -649,13 +722,10 @@ export async function verifyDevicePasskey(
       throw err;
     }
     const domErr = err as { name?: string; message?: string };
-    const errMsg = String(domErr?.message ?? '');
-    // If the platform/agent restricted WebAuthn (e.g. opened inside WhatsApp In-App Browser)
-    // AND this browser already holds the student's verified deviceToken, sign with WebCrypto ECDSA
-    if (
-      localDeviceToken === expectedDeviceToken &&
-      /not supported|platform|agent|security|unimplemented/i.test(errMsg)
-    ) {
+    // If the platform/agent restricted WebAuthn (e.g. WhatsApp In-App Browser, Phoenix,
+    // or Android OEM Keymaster quirk) AND this browser already holds the student's
+    // verified deviceToken, sign with the local WebCrypto ECDSA device vault instead.
+    if (localDeviceToken === expectedDeviceToken && isWebAuthnPlatformError(err)) {
       const webauthnProof = await createWebCryptoProof(expectedDeviceToken, sessionId);
       return { passkeyId: expectedPasskeyId, deviceToken: expectedDeviceToken, webauthnProof };
     }

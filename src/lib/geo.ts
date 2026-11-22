@@ -15,14 +15,22 @@ export function distanceMeters(a: { lat: number; lng: number }, b: { lat: number
 }
 
 interface LocateOptions {
-  /** Keep watching until accuracy is at or below this many metres. */
+  /** Resolve immediately once accuracy is at or below this many metres. */
   targetAccuracy?: number;
   /** Maximum total time to wait for a usable fix. */
   timeoutMs?: number;
   /** Never return a fix whose reported uncertainty exceeds this many metres. */
   maxAccuracy?: number;
+  /**
+   * Once a usable fix (<= maxAccuracy) is obtained, wait at most this many ms
+   * for GPS to tighten toward targetAccuracy before resolving with the best fix.
+   * Prevents indoor phones settled at e.g. ±70m from hanging for the full 90s timeout.
+   */
+  settleMs?: number;
   /** Called on every reading so the UI can show GPS progress (metres of uncertainty). */
   onProgress?: (accuracyM: number) => void;
+  /** Optional AbortSignal to cancel an in-flight location watch cleanly. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -78,71 +86,111 @@ export function locate({
   targetAccuracy = 50,
   timeoutMs = 90_000,
   maxAccuracy = 250,
+  settleMs = 8_000,
   onProgress,
+  signal,
 }: LocateOptions = {}): Promise<GeoFix> {
   return new Promise((resolve, reject) => {
     if (!window.isSecureContext) return reject(appError('GEO_INSECURE'));
     if (!('geolocation' in navigator)) return reject(appError('GEO_UNSUPPORTED'));
     if (detectGeolocationTampering()) return reject(appError('GEO_SPOOF_DETECTED'));
+    if (signal?.aborted) return reject(appError('GEO_CANCELLED'));
 
     let best: GeoFix | null = null;
     let settled = false;
     let watchId: number | undefined;
     let timer: ReturnType<typeof setTimeout>;
-    let nudgeTimer: ReturnType<typeof setTimeout> | undefined;
+    let settleTimer: ReturnType<typeof setTimeout> | undefined;
+    const nudgeTimers: ReturnType<typeof setTimeout>[] = [];
+
+    const onAbort = () => {
+      finish(() => reject(appError('GEO_CANCELLED')));
+    };
 
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
       if (watchId !== undefined) navigator.geolocation.clearWatch(watchId);
       clearTimeout(timer);
-      if (nudgeTimer !== undefined) clearTimeout(nudgeTimer);
+      if (settleTimer !== undefined) clearTimeout(settleTimer);
+      for (const t of nudgeTimers) clearTimeout(t);
+      signal?.removeEventListener('abort', onAbort);
       fn();
     };
 
+    signal?.addEventListener('abort', onAbort, { once: true });
+
     const onPosition = (pos: GeolocationPosition) => {
+      if (settled) return;
       if (isSyntheticPosition(pos)) {
         return finish(() => reject(appError('GEO_SPOOF_DETECTED')));
       }
       const fix = { lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy: pos.coords.accuracy };
       if (!best || fix.accuracy < best.accuracy) best = fix;
       onProgress?.(Math.round(best.accuracy));
-      if (fix.accuracy <= targetAccuracy) finish(() => resolve(fix));
+
+      if (fix.accuracy <= targetAccuracy) {
+        finish(() => resolve(fix));
+        return;
+      }
+
+      // Once we have a usable fix (<= maxAccuracy), give GPS a brief settle window
+      // to tighten toward targetAccuracy rather than stalling until the full 90s timeout.
+      if (best.accuracy <= maxAccuracy && settleTimer === undefined) {
+        if (settleMs <= 0) {
+          const finalFix = best;
+          finish(() => resolve(finalFix));
+        } else {
+          settleTimer = setTimeout(() => {
+            if (best && best.accuracy <= maxAccuracy) {
+              const finalFix = best;
+              finish(() => resolve(finalFix));
+            }
+          }, settleMs);
+        }
+      }
     };
+
+    const startWatch = () =>
+      navigator.geolocation.watchPosition(
+        onPosition,
+        (err) => {
+          // Permission denial is definitive and should be shown immediately.
+          // POSITION_UNAVAILABLE/TIMEOUT can be transient while Android Chrome
+          // initializes GPS; keep the watch alive and let the overall deadline
+          // decide whether a sufficiently accurate fix was obtained.
+          if (err.code === err.PERMISSION_DENIED) {
+            finish(() => reject(appError('GEO_DENIED')));
+          }
+        },
+        {
+          enableHighAccuracy: true,
+          // Force a fresh GNSS/GPS hardware fix instead of letting Android Chrome's
+          // Fused Location Provider return a stale +/-2000m cell-tower cache.
+          maximumAge: 0,
+        },
+      );
 
     // Do not set GeolocationPositionOptions.timeout here. On Android Chrome,
     // the browser-level timeout can fire before the phone's location provider
     // produces its first fix and prematurely ends a watch that could still work.
     // The independent timer below is the single overall deadline.
-    watchId = navigator.geolocation.watchPosition(
-      onPosition,
-      (err) => {
-        // Permission denial is definitive and should be shown immediately.
-        // POSITION_UNAVAILABLE/TIMEOUT can be transient while Android Chrome
-        // initializes GPS; keep the watch alive and let the overall deadline
-        // decide whether a sufficiently accurate fix was obtained.
-        if (err.code === err.PERMISSION_DENIED) {
-          finish(() => reject(appError('GEO_DENIED')));
-        }
-      },
-      {
-        enableHighAccuracy: true,
-        // Force a fresh GNSS/GPS hardware fix instead of letting Android Chrome's
-        // Fused Location Provider return a stale +/-2000m cell-tower cache.
-        maximumAge: 0,
-      },
-    );
+    watchId = startWatch();
 
-    if (timeoutMs > 12_000) {
-      nudgeTimer = setTimeout(() => {
-        if (!settled && (!best || best.accuracy > maxAccuracy)) {
-          navigator.geolocation.getCurrentPosition(
-            onPosition,
-            () => {},
-            { enableHighAccuracy: true, maximumAge: 0, timeout: 20_000 },
-          );
-        }
-      }, 12_000);
+    for (const delay of [10_000, 28_000]) {
+      if (timeoutMs > delay) {
+        nudgeTimers.push(
+          setTimeout(() => {
+            if (!settled && (!best || best.accuracy > maxAccuracy)) {
+              navigator.geolocation.getCurrentPosition(
+                onPosition,
+                () => {},
+                { enableHighAccuracy: true, maximumAge: 0, timeout: 20_000 },
+              );
+            }
+          }, delay),
+        );
+      }
     }
 
     timer = setTimeout(() => {

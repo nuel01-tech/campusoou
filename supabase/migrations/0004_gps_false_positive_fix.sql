@@ -108,7 +108,7 @@ begin
   -- Keep validation based on valid coordinates, reported accuracy, the
   -- server-side geofence, registered-device binding and one-time passkey proof.
 
-  if v_distance - least(p_accuracy, 25) > v_session.radius_m then
+  if v_distance - least(p_accuracy, 50) > v_session.radius_m then
     raise exception 'OUT_OF_RANGE' using detail = round(v_distance)::text;
   end if;
 

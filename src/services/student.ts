@@ -1,6 +1,7 @@
 /** Data access used by the student-facing pages. */
 import { supabase } from './db';
 import { AppError, appError, toAppError, unwrap } from '@/lib/errors';
+import { serverNowMs } from '@/lib/clock';
 import type { Attendance, GeoFix, Session, Student } from '@/types';
 
 export interface MyEnrollment {
@@ -82,20 +83,23 @@ export async function bindStudentPasskey(passkeyId: string, deviceToken: string)
 
 export async function listOpenSessions(classId: string): Promise<Session[]> {
   // Prefer the coordinate-masked server RPC so session lat/lng and security_code
-  // are never transmitted to student browsers (defeating DevTools coordinate inspection).
+  // are never transmitted to student browsers (defeating DevTools coordinate inspection)
+  // and filtering uses Postgres server time rather than the phone's local clock.
   const rpcRes = await supabase.rpc('list_open_student_sessions', { p_class_id: classId });
   if (!rpcRes.error && Array.isArray(rpcRes.data)) {
     return rpcRes.data as Session[];
   }
 
-  const now = new Date().toISOString();
+  const nowMs = serverNowMs();
+  const startCutoff = new Date(nowMs + 60_000).toISOString();
+  const endCutoff = new Date(nowMs).toISOString();
   const rows = unwrap(
     await supabase
       .from('sessions')
       .select('id, class_id, course_code, venue, radius_m, week, starts_at, ends_at, security_code, created_at')
       .eq('class_id', classId)
-      .lte('starts_at', now)
-      .gt('ends_at', now)
+      .lte('starts_at', startCutoff)
+      .gt('ends_at', endCutoff)
       .order('starts_at', { ascending: false }),
   );
   return (rows as Partial<Session>[]).map((s) => ({
@@ -107,7 +111,7 @@ export async function listOpenSessions(classId: string): Promise<Session[]> {
   }));
 }
 
-export async function listMyCheckIns(limit = 30): Promise<MyCheckIn[]> {
+export async function listMyCheckIns(limit = 200): Promise<MyCheckIn[]> {
   const rows = unwrap(
     await supabase
       .from('attendance')
@@ -125,7 +129,7 @@ export async function checkIn(
   deviceToken: string,
   webauthnProof?: string,
 ): Promise<Attendance> {
-  const { data, error } = await supabase.rpc('check_in', {
+  const params = {
     p_session_id: sessionId,
     p_lat: fix.lat,
     p_lng: fix.lng,
@@ -134,7 +138,19 @@ export async function checkIn(
     p_device_token: deviceToken,
     p_webauthn_proof: webauthnProof ?? null,
     p_security_code: null,
-  });
+  };
+
+  let { data, error } = await supabase.rpc('check_in', params);
+
+  // If the access token expired while the tab sat open in the background during class,
+  // refresh the session once and retry the RPC automatically. Because the first call
+  // failed before inserting into `attendance`, the one-time proof is still unspent.
+  if (error && toAppError(error).code === 'NOT_AUTHENTICATED') {
+    const { data: refreshed } = await supabase.auth.refreshSession().catch(() => ({ data: { session: null } }));
+    if (refreshed?.session) {
+      ({ data, error } = await supabase.rpc('check_in', params));
+    }
+  }
 
   // Never retry without p_webauthn_proof. The database requires the proof and
   // accepting a reduced-argument retry only converts a schema-cache problem into
